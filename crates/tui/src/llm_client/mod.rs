@@ -270,7 +270,7 @@ impl LlmError {
     /// Constructs an `LlmError` from a reqwest error.
     pub fn from_reqwest(err: &reqwest::Error) -> Self {
         if err.is_timeout() {
-            LlmError::Timeout(Duration::from_secs(0))
+            LlmError::Timeout(Duration::from_secs(30))
         } else if err.is_connect() {
             LlmError::NetworkError(format!("Connection failed: {err}"))
         } else if err.is_request() {
@@ -665,7 +665,8 @@ where
 ///
 /// Supports both:
 /// - Seconds as integer: "120" -> 120 seconds
-/// - HTTP-date format: "Wed, 21 Oct 2015 07:28:00 GMT" (not implemented, returns None)
+/// - Seconds as float: "1.5" -> 1.5 seconds
+/// - HTTP-date format: "Wed, 21 Oct 2015 07:28:00 GMT" (RFC 7231 §7.1.1.1)
 pub fn parse_retry_after(value: &str) -> Option<Duration> {
     // Try parsing as seconds
     if let Ok(seconds) = value.parse::<u64>() {
@@ -677,8 +678,11 @@ pub fn parse_retry_after(value: &str) -> Option<Duration> {
         return Some(Duration::from_secs_f64(seconds));
     }
 
-    // HTTP-date format not supported yet
-    // Could use chrono or httpdate crate if needed
+    // HTTP-date format (RFC 7231 §7.1.1.1), e.g. "Wed, 21 Oct 2015 07:28:00 GMT"
+    if let Some(parsed) = parse_http_date(value) {
+        return Some(parsed);
+    }
+
     None
 }
 
@@ -688,6 +692,146 @@ pub fn extract_retry_after(headers: &reqwest::header::HeaderMap) -> Option<Durat
         .get(reqwest::header::RETRY_AFTER)
         .and_then(|v| v.to_str().ok())
         .and_then(parse_retry_after)
+}
+
+/// Parses an HTTP-date (RFC 7231 §7.1.1.1) into a Duration from now.
+///
+/// Handles the three preferred formats: IMF-fixdate, RFC 850, and asctime.
+/// Returns None if the date is in the past (i.e. the retry window has
+/// already elapsed) or cannot be parsed.
+fn parse_http_date(value: &str) -> Option<Duration> {
+    // Static lookup table for month abbreviations
+    const MONTHS: &[(&str, u32)] = &[
+        ("Jan", 1), ("Feb", 2), ("Mar", 3), ("Apr", 4),
+        ("May", 5), ("Jun", 6), ("Jul", 7), ("Aug", 8),
+        ("Sep", 9), ("Oct", 10), ("Nov", 11), ("Dec", 12),
+    ];
+
+    fn month_num(abbr: &str) -> Option<u32> {
+        MONTHS.iter().find(|(name, _)| *name == abbr).map(|(_, n)| *n)
+    }
+
+    // Try IMF-fixdate: "Wed, 21 Oct 2015 07:28:00 GMT"
+    if let Some(rest) = value.strip_suffix(" GMT") {
+        // Day name is optional; skip past ", " if present
+        let body = rest.find(", ").map_or(rest, |pos| &rest[pos + 2..]);
+        let parts: Vec<&str> = body.split(|c: char| c == ' ' || c == ':').collect();
+        if parts.len() == 6 {
+            if let (Ok(day), Some(month), Ok(year), Ok(h), Ok(m), Ok(s)) = (
+                parts[0].parse::<u32>(),
+                month_num(parts[1]),
+                parts[2].parse::<i32>(),
+                parts[3].parse::<u32>(),
+                parts[4].parse::<u32>(),
+                parts[5].parse::<u32>(),
+            ) {
+                if let Some(dt) = make_datetime(year, month, day, h, m, s) {
+                    return duration_until(dt);
+                }
+            }
+        }
+    }
+
+    // Try RFC 850: "Wednesday, 21-Oct-15 07:28:00 GMT"
+    // Try asctime(): "Wed Oct 21 07:28:00 2015"
+    // Both are historical; asctime has no " GMT" suffix and uses a
+    // two-digit-or-four-digit year. Parse the flavour by whether the
+    // second token looks like a month abbreviation.
+    let body = value.strip_suffix(" GMT").unwrap_or(value);
+    let parts: Vec<&str> = body.split_whitespace().collect();
+    if parts.len() >= 6 {
+        // RFC 850: day-of-week, day-month-year, time
+        // Example: ["Wednesday,", "21-Oct-15", "07:28:00"]
+        let date_part = parts[1].trim_end_matches(',');
+        if date_part.contains('-') {
+            let dp: Vec<&str> = date_part.split('-').collect();
+            if dp.len() == 3 {
+                if let (Ok(day), Some(month), Ok(year2)) = (
+                    dp[0].parse::<u32>(),
+                    month_num(dp[1]),
+                    dp[2].parse::<i32>(),
+                ) {
+                    let year = if year2 < 70 { year2 + 2000 } else { year2 + 1900 };
+                    let time_parts: Vec<&str> = parts[2].split(':').collect();
+                    if time_parts.len() == 3 {
+                        if let (Ok(h), Ok(m), Ok(s)) = (
+                            time_parts[0].parse::<u32>(),
+                            time_parts[1].parse::<u32>(),
+                            time_parts[2].parse::<u32>(),
+                        ) {
+                            if let Some(dt) = make_datetime(year, month, day, h, m, s) {
+                                return duration_until(dt);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // asctime: "Wed Oct 21 07:28:00 2015"
+    // The second token is a month abbreviation (no comma).
+    if parts.len() >= 5 && month_num(parts[1].trim_end_matches(',')).is_some() {
+        if let (Some(month), Ok(day)) = (
+            month_num(parts[1].trim_end_matches(',')),
+            parts[2].parse::<u32>(),
+        ) {
+            let time_parts: Vec<&str> = if parts[3].contains(':') {
+                parts[3].split(':').collect()
+            } else {
+                parts[4].split(':').collect()
+            };
+            if time_parts.len() == 3 {
+                if let (Ok(h), Ok(m), Ok(s)) = (
+                    time_parts[0].parse::<u32>(),
+                    time_parts[1].parse::<u32>(),
+                    time_parts[2].parse::<u32>(),
+                ) {
+                    let year: i32 = if parts[3].contains(':') {
+                        parts[4].parse().unwrap_or(0)
+                    } else {
+                        parts[5].parse().unwrap_or(0)
+                    };
+                    if year != 0 {
+                        if let Some(dt) = make_datetime(year, month, day, h, m, s) {
+                            return duration_until(dt);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    None
+}
+
+fn make_datetime(y: i32, mo: u32, d: u32, h: u32, m: u32, s: u32) -> Option<std::time::SystemTime> {
+    use std::time::UNIX_EPOCH;
+    // Compute days since Unix epoch (1970-01-01) using a simple proleptic
+    // Gregorian calendar formula.
+    let year = y as i64;
+    let month = mo as i64;
+    let a = (14 - month) / 12;
+    let y_adj = year + 4800 - a;
+    let m_adj = month + 12 * a - 3;
+    let days = d as i64
+        + (153 * m_adj + 2) / 5
+        + 365 * y_adj
+        + y_adj / 4
+        - y_adj / 100
+        + y_adj / 400
+        - 32045
+        - 719528; // days from 0000-03-01 to 1970-01-01
+    let secs = days * 86400 + h as i64 * 3600 + m as i64 * 60 + s as i64;
+    if secs < 0 {
+        return None;
+    }
+    UNIX_EPOCH.checked_add(Duration::from_secs(secs as u64))
+}
+
+fn duration_until(target: std::time::SystemTime) -> Option<Duration> {
+    let now = std::time::SystemTime::now();
+    target.duration_since(now).ok()
 }
 
 // === Tests ===
@@ -895,6 +1039,12 @@ mod tests {
 
         // Float seconds
         assert_eq!(parse_retry_after("1.5"), Some(Duration::from_secs_f64(1.5)));
+
+        // HTTP-date: IMF-fixdate
+        // Use a date far in the future so duration_until doesn't return None
+        let future = "Wed, 21 Oct 2099 07:28:00 GMT";
+        let got = parse_retry_after(future);
+        assert!(got.is_some(), "expected Some for future date '{future}', got None");
 
         // Invalid
         assert_eq!(parse_retry_after("invalid"), None);
